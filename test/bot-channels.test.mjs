@@ -405,7 +405,7 @@ const FS_APPS = {
   cli_ops: { secret: 'sec_ops', token: 't-ops', name: 'Ops Assistant', openId: 'ou_bot_ops' },
 }
 
-function feishu({ parent, reactions = true, chats = {}, refuse = [] } = {}) {
+function feishu({ parent, messages = {}, reactions = true, chats = {}, refuse = [] } = {}) {
   return (req) => {
     const path = req.url.replace(/^https:\/\/open\.(feishu\.cn|larksuite\.com)/, '')
     if (path === '/open-apis/auth/v3/tenant_access_token/internal') {
@@ -435,15 +435,19 @@ function feishu({ parent, reactions = true, chats = {}, refuse = [] } = {}) {
     }
     if (path === '/open-apis/im/v1/chats/oc_group') return { body: { code: 0, data: { name: 'Release war room' } } }
     if (path === '/open-apis/im/v1/messages/om_parent') return parent ? { body: { code: 0, data: { items: [parent] } } } : { body: { code: 230002 } }
-    if (path === '/open-apis/im/v1/messages/om_file/resources/file_v1?type=file') return { body: 'step 1 ok\nstep 2 failed\n' }
-    if (path === '/open-apis/im/v1/messages/om_img/resources/img_1?type=image') {
-      return { headers: { 'content-type': 'image/png' }, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }
+    const messageId = /^\/open-apis\/im\/v1\/messages\/([^/?]+)$/.exec(path)?.[1]
+    if (messageId && messageId in messages) {
+      return messages[messageId] ? { body: { code: 0, data: { items: [messages[messageId]] } } } : { body: { code: 230002 } }
     }
-    if (path === '/open-apis/im/v1/messages/om_post/resources/img_2?type=image') {
+    if (/^\/open-apis\/im\/v1\/messages\/[^/]+\/resources\/file_v1\?type=file$/.test(path)) return { body: 'step 1 ok\nstep 2 failed\n' }
+    if (/^\/open-apis\/im\/v1\/messages\/[^/]+\/resources\/img_2\?type=image$/.test(path)) {
       return { headers: { 'content-type': 'image/jpeg' }, body: Buffer.from([0xff, 0xd8]) }
     }
-    if (path === '/open-apis/im/v1/messages/om_post_big/resources/img_big?type=image') {
+    if (/^\/open-apis\/im\/v1\/messages\/[^/]+\/resources\/img_big\?type=image$/.test(path)) {
       return { body: Buffer.alloc(10 * 1024 * 1024 + 1) }
+    }
+    if (/^\/open-apis\/im\/v1\/messages\/[^/]+\/resources\/img_\d+\?type=image$/.test(path)) {
+      return { headers: { 'content-type': 'image/png' }, body: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }
     }
     if (path.endsWith('/reactions')) return reactions ? { body: { code: 0, data: {} } } : { body: { code: 231001, msg: 'no permission' } }
     if (path.startsWith('/open-apis/im/v1/messages')) return { body: { code: 0, data: {} } }
@@ -628,6 +632,185 @@ test('feishu-bot: files, images and the images of rich text come in as files', a
   for (const request of plugin.requests.filter((r) => r.download)) {
     assert.equal(request.headers.authorization, 'Bearer t-dev')
   }
+  await plugin.emit('botChannel.stop', { channel: 'feishu', connection: 'c1' })
+})
+
+test('feishu-bot: group mentions carry attachments from quoted own or other messages, including bare mentions and posts', async () => {
+  const mentionDev = { key: '@_user_1', id: { open_id: 'ou_bot_dev' }, name: 'Dev Assistant' }
+  const postBody = (title, text, keys) =>
+    JSON.stringify({
+      title,
+      content: [[...(text ? [{ tag: 'text', text }] : []), ...keys.map((image_key) => ({ tag: 'img', image_key }))]],
+    })
+  const plugin = loadPlugin('feishu-bot', {
+    credentials: { c1: { appId: 'cli_dev', appSecret: 'sec_dev' } },
+    fetch: feishu({
+      messages: {
+        om_self_file: {
+          message_id: 'om_self_file',
+          msg_type: 'file',
+          body: { content: JSON.stringify({ file_key: 'file_v1', file_name: 'deploy.log' }) },
+          sender: { id: 'ou_alice', id_type: 'open_id', sender_type: 'user' },
+        },
+        om_other_img: {
+          message_id: 'om_other_img',
+          msg_type: 'image',
+          body: { content: JSON.stringify({ image_key: 'img_1' }) },
+          sender: { id: 'ou_bob', id_type: 'open_id', sender_type: 'user' },
+        },
+        om_bob_post: {
+          message_id: 'om_bob_post',
+          msg_type: 'post',
+          body: { content: postBody('Crash', 'see trace', ['img_2', 'img_big']) },
+          sender: { id: 'ou_bob', id_type: 'open_id', sender_type: 'user' },
+        },
+        om_self_post: {
+          message_id: 'om_self_post',
+          msg_type: 'post',
+          body: { content: postBody('', 'draft note', ['img_2', 'img_3', 'img_4', 'img_5', 'img_6']) },
+          sender: { id: 'ou_alice', id_type: 'open_id', sender_type: 'user' },
+        },
+        om_text_only: {
+          message_id: 'om_text_only',
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: 'just words' }) },
+          sender: { id: 'ou_bob', id_type: 'open_id', sender_type: 'user' },
+        },
+        om_bot_file: {
+          message_id: 'om_bot_file',
+          msg_type: 'file',
+          body: { content: JSON.stringify({ file_key: 'file_v1', file_name: 'bot.log' }) },
+          sender: { id: 'cli_dev', id_type: 'app_id', sender_type: 'app' },
+        },
+      },
+    }),
+  })
+  const socket = await startFeishu(plugin, 'c1')
+
+  // 1) 引用自己发的文件并 @
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_self',
+      parent_id: 'om_self_file',
+      content: JSON.stringify({ text: '@_user_1 check my log' }),
+      mentions: [mentionDev],
+    }),
+  )
+  // 2) 引用他人发的文件/图片并 @
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_other',
+      parent_id: 'om_other_img',
+      content: JSON.stringify({ text: '@_user_1 explain screenshot' }),
+      mentions: [mentionDev],
+    }),
+  )
+  // 3) 无正文仅引用文件并 @（包括纯 @ 提及与空文本载荷；无附件的空正文引用与引用机器人消息仍被忽略）
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_bare_at',
+      parent_id: 'om_self_file',
+      content: JSON.stringify({ text: '@_user_1' }),
+      mentions: [mentionDev],
+    }),
+  )
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_empty',
+      parent_id: 'om_self_file',
+      content: JSON.stringify({ text: '' }),
+      mentions: [mentionDev],
+    }),
+  )
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_empty_no_file',
+      parent_id: 'om_text_only',
+      content: JSON.stringify({ text: '' }),
+      mentions: [mentionDev],
+    }),
+  )
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_bot',
+      parent_id: 'om_bot_file',
+      content: JSON.stringify({ text: '' }),
+      mentions: [mentionDev],
+    }),
+  )
+  // 4) 引用含文本与附件（含 >10MB 过滤、引用自身文本作为资料而非指令、MAX_FILES=5 上限与去重）
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_post',
+      parent_id: 'om_bob_post',
+      content: JSON.stringify({ text: '@_user_1 root cause?' }),
+      mentions: [mentionDev],
+    }),
+  )
+  const beforeMergeDownloads = plugin.requests.filter((r) => r.download).length
+  await sendEvent(
+    plugin,
+    socket,
+    fsEvent({
+      message_id: 'om_q_merge',
+      parent_id: 'om_self_post',
+      message_type: 'post',
+      content: postBody('', '@_user_1 compare', ['img_1', 'img_2']),
+      mentions: [mentionDev],
+    }),
+  )
+  const mergeDownloadUrls = plugin.requests
+    .filter((r) => r.download)
+    .slice(beforeMergeDownloads)
+    .map((r) => r.url)
+
+  assert.deepEqual(
+    plugin.inbounds.map((m) => m.messageId),
+    ['om_q_self', 'om_q_other', 'om_q_bare_at', 'om_q_empty', 'om_q_post', 'om_q_merge'],
+  )
+  const [qSelf, qOther, qBareAt, qEmpty, qPost, qMerge] = plugin.inbounds
+
+  assert.equal(qSelf.text, '@Dev Assistant check my log')
+  assert.equal(qSelf.quoted, null)
+  assert.deepEqual(qSelf.files.map((f) => f.name), ['deploy.log'])
+  assert.equal(plugin.handed(qSelf.files[0].handle).bytes.toString('utf8'), 'step 1 ok\nstep 2 failed\n')
+
+  assert.equal(qOther.text, '@Dev Assistant explain screenshot')
+  assert.equal(qOther.quoted, null)
+  assert.deepEqual(qOther.files.map((f) => f.name), ['img_1.png'])
+
+  assert.equal(qBareAt.text, '@Dev Assistant')
+  assert.equal(qBareAt.quoted, null)
+  assert.deepEqual(qBareAt.files.map((f) => f.name), ['deploy.log'])
+
+  assert.equal(qEmpty.text, '')
+  assert.equal(qEmpty.quoted, null)
+  assert.deepEqual(qEmpty.files.map((f) => f.name), ['deploy.log'])
+
+  assert.equal(qPost.text, '@Dev Assistant root cause?')
+  assert.deepEqual(qPost.quoted, { authorLabel: 'Bob Li', text: 'Crash\nsee trace' })
+  assert.deepEqual(qPost.files.map((f) => f.name), ['img_2.jpg'])
+
+  assert.equal(qMerge.text, '@Dev Assistant compare')
+  assert.deepEqual(qMerge.quoted, { authorLabel: 'Alice Wang', text: 'draft note' })
+  assert.deepEqual(qMerge.files.map((f) => f.name), ['img_1.png', 'img_2.jpg', 'img_3.png', 'img_4.png', 'img_5.png'])
+  assert.equal(mergeDownloadUrls.filter((u) => u.includes('/img_2?')).length, 1, 'duplicate resource key is downloaded once')
+  assert.equal(mergeDownloadUrls.some((u) => u.includes('/img_6?')), false, 'stops downloading at MAX_FILES=5')
+
   await plugin.emit('botChannel.stop', { channel: 'feishu', connection: 'c1' })
 })
 

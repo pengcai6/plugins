@@ -778,25 +778,24 @@ function roleOf(envelope) {
 }
 
 /**
- * The message this one replies to, when someone other than the sender and this app wrote it.
- * @param {Connection} conn @param {string} parentId @param {string} senderOpenId @param {string} chatId
+ * The message this one replies to, when someone other than this app wrote it.
+ * @param {Connection} conn @param {string} parentId @param {string} chatId
+ * @param {{ name: string; handle: string }[]} files @param {Set<string>} seen
  */
-async function quotedOf(conn, parentId, senderOpenId, chatId) {
+async function quotedOf(conn, parentId, chatId, files, seen) {
   try {
     const data = await openGet(conn, `/open-apis/im/v1/messages/${encodeURIComponent(parentId)}`)
     const item = Array.isArray(data?.items) ? data.items[0] : null
     if (!item || typeof item.body?.content !== 'string') return null
     const author = item.sender ?? {}
-    if (typeof author.id !== 'string' || author.id === senderOpenId) return null
-    let authorLabel
-    if (author.sender_type === 'app') {
-      if (author.id === conn.appId) return null
-      authorLabel = author.id
-    } else {
-      authorLabel = await nameOf(conn, author.id, chatId)
-    }
-    const text = extractMessageText(item.msg_type ?? 'text', item.body.content, item.mentions)
-    return text ? { authorLabel, text } : null
+    if (typeof author.id !== 'string' || author.id === conn.appId || author.id === conn.botOpenId) return null
+    const msgType = item.msg_type ?? 'text'
+    await filesOf(conn, item.message_id || parentId, msgType, item.body.content, files, seen)
+    const text = extractMessageText(msgType, item.body.content, item.mentions)
+    if (!text) return null
+    const authorLabel =
+      author.sender_type === 'app' || author.sender_type === 'bot' ? author.id : await nameOf(conn, author.id, chatId)
+    return { authorLabel, text }
   } catch {
     return null
   }
@@ -842,12 +841,15 @@ function imageExtension(contentType) {
  * What a message brings to hand to Kettu, each file up to 10 MB: Kettu holds the bytes and the
  * plugin passes on their handles.
  * @param {Connection} conn @param {string} messageId @param {string} messageType @param {string} contentJson
+ * @param {{ name: string; handle: string }[]} [files] @param {Set<string>} [seen]
  * @returns {Promise<{ name: string; handle: string }[]>}
  */
-async function filesOf(conn, messageId, messageType, contentJson) {
-  /** @type {{ name: string; handle: string }[]} */
-  const files = []
-  for (const item of resourcesOf(messageType, contentJson).slice(0, MAX_FILES)) {
+async function filesOf(conn, messageId, messageType, contentJson, files = [], seen = new Set()) {
+  for (const item of resourcesOf(messageType, contentJson)) {
+    if (files.length >= MAX_FILES) break
+    const resource = `${item.type}:${item.key}`
+    if (seen.has(resource)) continue
+    seen.add(resource)
     try {
       const res = await kettu.call(
         'network.download',
@@ -895,7 +897,13 @@ async function handleReceiveEvent(conn, envelope) {
   }
 
   // Kettu drops a bot's message, so its files, its name and what it quotes are not worth fetching.
-  const files = fromBot ? [] : await filesOf(conn, msg.message_id, messageType, content)
+  /** @type {Set<string>} */
+  const seen = new Set()
+  const files = fromBot ? [] : await filesOf(conn, msg.message_id, messageType, content, [], seen)
+  const quoted =
+    msg.parent_id && msg.parent_id !== msg.message_id && !fromBot
+      ? await quotedOf(conn, msg.parent_id, msg.chat_id, files, seen)
+      : null
   if (!text && files.length === 0) return
 
   if (isGroup && msg.thread_id) await rememberThread(conn.id, msg.thread_id, msg.message_id)
@@ -913,7 +921,7 @@ async function handleReceiveEvent(conn, envelope) {
     isDirect,
     text,
     chatTitle: chat?.title ?? null,
-    quoted: msg.parent_id && !fromBot ? await quotedOf(conn, msg.parent_id, senderOpenId, msg.chat_id) : null,
+    quoted,
     role: roleOf(envelope),
     ...(chat?.topics && msg.thread_id ? { key: msg.thread_id } : {}),
     ...(fromBot ? { fromBot: true } : {}),
